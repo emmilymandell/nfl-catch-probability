@@ -1,0 +1,656 @@
+---
+title: "Quantifying Pass Difficulty and Receiver Performance Using NFL Tracking Data"
+subtitle: "A Gradient Boosted Machine Learning Approach to Catch Probability and Receptions Over Expected"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    theme: cosmo
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+```{r}
+#| echo: false
+#| results: "hide"
+#| message: false
+#| warning: false
+
+library(readr)
+library(dplyr)
+library(purrr)
+library(xgboost)
+library(ggplot2)
+library(tibble)
+library(pROC)
+library(SHAPforxgboost)
+library(knitr)
+
+set.seed(123)
+
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center",
+  fig.width = 8, fig.height = 5, dpi = 300)
+knitr::opts_knit$set(root.dir = "~/Downloads/projects/catch probability/data")
+```
+
+## Executive Summary
+
+Passing plays are the primary driver of offensive efficiency in modern football, yet evaluating target difficulty and receiver skill remains challenging using traditional box-score metrics. Whether a pass is completed depends on an intricate interplay of spatial geometry, athlete kinematics, defensive coverage pressure, and route design.
+
+Utilizing high-resolution tracking data from the **NFL Big Data Bowl**, this project develops an end-to-end Machine Learning framework to quantify **Catch Probability** at the moment of pass release and evaluate player performance through **Catch Probability Added (CPA)**, also known as **Receptions Over Expected (ROE)**.
+
+After training, the model learned patterns consistent with football intuition: receivers who start closer to the ball’s landing point, create greater initial separation from coverage defenders, or run higher-percentage underneath routes tend to have higher chances of securing the catch. The model successfully assigned calibrated probabilities that reflect the relative difficulty of different pass attempts.
+
+This catch probability framework offers direct utility across football operations:
+
+- **Coaching & Play Design:** Coaches can diagnose whether an incomplete pass resulted from tight defensive leverage, route spacing, or execution breakdown.
+
+- **Pro & College Scouting:** Analysts can compare receivers fairly by adjusting raw catch totals for target difficulty (`CPA`).
+
+- **Game Planning:** Coordinators can identify which formations and route concepts consistently generate high-probability throws and quantify receiver effectiveness.
+
+### Key Contributions & Business Impact
+
+1.  **Spatial & Temporal Feature Pipeline:** Extracted frame-by-frame player coordinates at pass release ($t_{\text{release}}$) and arrival ($t_{\text{arrival}}$) to quantify receiver-to-target distance, initial speed, defensive separation, and ball flight time across validated receiver targeted plays.
+
+2.  **Leakage-Free, Game-Grouped Cross-Validated XGBoost Model:** Built an optimized Gradient Boosted Decision Tree classifier for catch probability, evaluated using **5-Fold Group Cross-Validation** (grouped by **`game_id`**) with early stopping, preventing game-specific tracking patterns from leaking across train/validation splits and ensuring genuine out-of-sample probabilistic estimates.
+
+3.  **Feature Importance with SHAP Values:** Utilized SHAP (SHapley Additive exPlanations) to demonstrate that target distance (`0.600` mean $|\text{SHAP}|$) and defender separation (`0.459` mean $|\text{SHAP}|$) drive the vast majority of model marginal contributions, uncovering non-linear velocity and coverage thresholds.
+
+4.  **Contextual Player Evaluation:** Formulated **Catch Probability Added (CPA)** ($\text{Catch Outcome} - \text{Catch Probability}$) to decouple play context from receiver execution across routes and individual receivers, allowing NFL personnel and coaching staff to identify elite catch-point performers independent of scheme or quarterback accuracy.
+
+## Introduction
+
+In modern sports analytics, assessing passing efficiency requires moving beyond binary completion statistics. A 5-yard check-down throw against soft coverage carries a vastly different baseline difficulty than a contested 30-yard sideline route under heavy defensive pressure. With the increasing availability of detailed player-tracking data, analysts now have the opportunity to quantify aspects of receiver performance and play difficulty that were previously unobservable.
+
+We aim to predict whether a targeted receiver will complete a pass based on spatial, temporal, and contextual features computed at and around the moment the ball is thrown, by constructing a model that captures the underlying physical and strategic factors associated with successful receptions, while providing interpretable insights that can support coaching decisions, player evaluation, and play design analysis.
+
+This project leverages tracking data recorded at 10 frames per second to answer two core questions:
+
+1.  What is the baseline probability that a targeted receiver catches a pass given the spatial configuration and movement dynamics at the time of release?
+
+2.  Which route concepts and individual receivers consistently exceed expected catch probabilities, and which plays present the highest execution difficulty?
+
+# Data Pipeline & Dataset Construction
+
+The dataset combines pre-pass player tracking data (describing offensive and defensive spatial configuration up to throw release) and post-pass player tracking records (capturing movement while the ball is in flight) with play-by-play categorical annotations (including the official result of each pass and descriptors of the offensive design) to reconstruct the full temporal structure of each passing play. The pipeline filters for targeted receivers, validates frame integrity across release and arrival timestamps, and constructs explicit kinematic metrics.
+
+## Data Loading & Filtering
+
+We utilized data published as part of the 2025 NFL Big Data Bowl, incorporating player telemetry and play-level metadata from passing plays during the 2023 NFL season.
+
+```{r}
+#| code-summary: "Expand to view data ingestion scripts"
+# Load all pre-pass and post-pass tracking files
+input_files <- 
+  list.files("114239_nfl_competition_files_published_analytics_final/train",
+             pattern = "input_2023", 
+             full.names = TRUE)
+prepass <- map_df(input_files, read_csv)
+
+output_files <- 
+  list.files("114239_nfl_competition_files_published_analytics_final/train",
+             pattern = "output_2023", 
+             full.names = TRUE)
+postpass <- map_df(output_files, read_csv)
+
+# Load play-level contextual annotations
+plays <- read_csv("BDB2026_supplementary_data.csv")
+```
+
+## Identifying Target Receivers & Pass Timestamps
+
+To link route behavior to catch outcomes and reconstruct the temporal structure of each passing play, we isolated targeted receivers and computed exact frame boundaries for pass release ($t_{\text{release}}$) and pass arrival ($t_{\text{arrival}}$).
+
+```{r}
+#| code-summary: "Expand to view targeted receiver isolation and timeframe computation"
+# Isolate targeted receivers and ball landing coordinates
+targeted_receivers <- prepass %>%
+  filter(player_role == "Targeted Receiver") %>%
+  select(game_id, play_id, nfl_id, ball_land_x, ball_land_y) %>%
+  distinct()
+
+# Extract unique player-play combinations present in post-pass tracking data
+valid_output <- postpass %>%
+  distinct(game_id, play_id, nfl_id)
+
+# Retain only targeted receivers with complete tracking records across both phases
+valid_TR <- targeted_receivers %>%
+  inner_join(valid_output, by = c("game_id", "play_id", "nfl_id"))
+
+# Identify exact ball release frame (final recorded frame in pre-pass data)
+release_frame <- prepass %>%
+  group_by(game_id, play_id) %>%
+  summarise(release_frame = max(frame_id), .groups = "drop")
+
+# Identify ball arrival frame (final recorded frame in post-pass data)
+arrival_frames <- postpass %>%
+  group_by(game_id, play_id, nfl_id) %>%
+  summarise(arrival_frame = max(frame_id), .groups = "drop")
+
+# Merge release and arrival frame boundaries into validated targeted receiver table
+valid_TR <- valid_TR %>%
+  left_join(release_frame, by = c("game_id", "play_id")) %>%
+  left_join(arrival_frames, by = c("game_id", "play_id", "nfl_id"))
+```
+
+## Feature Engineering
+
+To capture physical execution demands without introducing post-event leakage from ball-flight outcomes, all movement features are extracted precisely at the frame of pass release ($t_{\text{release}}$).
+
+The feature set includes:
+
+- **`distance_to_ball`**: Euclidean distance (yards) from the receiver's position at release to the ball landing coordinate.
+
+- **`min_def_separation`**: Euclidean distance (yards) between the targeted receiver and the closest defensive coverage player at release.
+
+- **`speed_at_release`**: Instantaneous receiver speed ($\text{yd/s}$) at the moment of throw release.
+
+- **`flight_time`**: Total duration (in frames at 10 Hz) from pass release to arrival.
+
+- **`receiver_alignment` & `route_of_targeted_receiver`**: Strategic context factors encoding pre-snap formation geometry and assigned route design.
+
+```{r}
+#| code-summary: "Expand to view feature engineering scripts"
+# Extract receiver coordinates and movement speed at throw release
+release_spatial <- prepass %>%
+  left_join(release_frame, by = c("game_id", "play_id")) %>%
+  filter(frame_id == release_frame, player_role == "Targeted Receiver") %>%
+  select(game_id, play_id, nfl_id, x_rel = x, y_rel = y, speed_at_release = s)
+
+# Extract all coverage defenders' coordinates at throw release
+defender_spatial <- prepass %>%
+  left_join(release_frame, by = c("game_id", "play_id")) %>%
+  filter(frame_id == release_frame, player_role == "Defensive Coverage") %>%
+  select(game_id, play_id, def_x = x, def_y = y)
+
+# Compute minimum Euclidean distance from targeted receiver to closest defender at release
+separation_df <- release_spatial %>%
+  inner_join(defender_spatial, by = c("game_id", "play_id")) %>%
+  mutate(def_dist = sqrt((x_rel - def_x)^2 + (y_rel - def_y)^2)) %>%
+  group_by(game_id, play_id, nfl_id) %>%
+  summarise(min_def_separation = min(def_dist), .groups = "drop")
+
+# Build comprehensive modeling dataset
+valid_TR_clean <- valid_TR %>%
+  # Add receiver spatial features
+  left_join(release_spatial, by = c("game_id", "play_id", "nfl_id")) %>%
+  # Add defensive separation
+  left_join(separation_df, by = c("game_id", "play_id", "nfl_id")) %>%
+  # Add supplementary play metadata
+  left_join(plays %>% select(game_id, play_id, pass_result, receiver_alignment, route_of_targeted_receiver), 
+            by = c("game_id", "play_id")) %>%
+  mutate(
+    # Binary target variable: 1 if pass was completed ("C"), 0 otherwise
+    caught = ifelse(pass_result == "C", 1, 0),
+    # Straight line distance from receiver's release spot to ball landing spot
+    distance_to_ball = sqrt((ball_land_x - x_rel)^2 + (ball_land_y - y_rel)^2),
+    # Total duration (in frames) the ball remained in flight
+    flight_time = arrival_frame - release_frame,
+    # Convert categorical predictors to factors for one-hot encoding
+    receiver_alignment = as.factor(receiver_alignment),
+    route_of_targeted_receiver = as.factor(route_of_targeted_receiver)) %>%
+  # Drop any records with missing values in required features or target outcome
+  filter(!is.na(distance_to_ball),
+         !is.na(flight_time),
+         !is.na(speed_at_release),
+         !is.na(min_def_separation),
+         !is.na(receiver_alignment),
+         !is.na(route_of_targeted_receiver),
+         !is.na(caught))
+```
+
+# Single Play Tracking Visualization
+
+To conceptualize the tracking environment, we visualize a randomly sampled multi-frame pass play illustrating pre-throw route development (dotted lines), ball-in-air pursuit paths (solid lines), and the ball's landing coordinate.
+
+```{r}
+#| code-summary: "Expand to view tracking visualization code"
+# Select a random representative play with sufficient ball-flight tracking frames
+sample_play <- valid_TR_clean %>%
+  filter(flight_time >= 10) %>%
+  slice_sample(n = 1)
+
+# Extract variables from sample play
+g_id <- sample_play$game_id
+p_id <- sample_play$play_id
+wr_id <- sample_play$nfl_id
+ball_x <- sample_play$ball_land_x
+ball_y <- sample_play$ball_land_y
+
+# Create lookup table of player roles from pre-pass data
+play_roles <- prepass %>%
+  filter(game_id == g_id, play_id == p_id, !is.na(player_role)) %>%
+  distinct(nfl_id, player_role)
+
+# Filter pre-pass tracking frames for the selected play
+play_pre <- prepass %>%
+  filter(game_id == g_id, play_id == p_id) %>%
+  select(-any_of("player_role")) %>%
+  left_join(play_roles, by = "nfl_id") %>%
+  # Add phase label
+  mutate(phase = "Pre-throw")
+
+# Filter post-pass tracking frames for the selected play
+play_post <- postpass %>%
+  filter(game_id == g_id, play_id == p_id) %>%
+  select(-any_of("player_role")) %>%
+  # Attach player roles
+  left_join(play_roles, by = "nfl_id") %>%
+  # Add phase label
+  mutate(phase = "Ball in air")
+
+# Isolate the targeted receiver's ball-flight trajectory up to the arrival frame
+wr_traj <- play_post %>%
+  filter(nfl_id == wr_id, frame_id <= sample_play$arrival_frame)
+
+# Identify primary covering defender by finding defender closest across the first 5 ball-flight frames
+first_frames <- sort(unique(wr_traj$frame_id))[1:min(5, length(unique(wr_traj$frame_id)))]
+db_ids <- c()
+
+for (f in first_frames) {
+  wrpos <- play_post %>% filter(frame_id == f, nfl_id == wr_id)
+  dbpos <- play_post %>%
+    filter(frame_id == f, player_role == "Defensive Coverage") %>%
+    mutate(dist = sqrt((x - wrpos$x)^2 + (y - wrpos$y)^2)) %>%
+    arrange(dist)
+  # Record the closest defender's ID for frame f
+  if (nrow(dbpos) > 0) db_ids <- c(db_ids, dbpos$nfl_id[1])}
+
+# Select the defender who appeared closest most frequently during initial flight frames
+db_final <- if (length(db_ids) > 0) as.numeric(names(which.max(table(db_ids)))) else NA
+
+# Combine pre-throw and ball-in-air frames
+plot_tracking <- bind_rows(play_pre, play_post) %>%
+  filter(!is.na(player_role)) %>%
+  # Classify players into offense or defense
+  mutate(unit = ifelse(
+    player_role %in% c("Passer", "Targeted Receiver", "Other Route Runner"),
+    "Offense", "Defense")) %>%
+  # Sort chronologically
+  arrange(nfl_id, frame_id)
+
+# Split combined tracking dataframe into separate layers so each phase gets its own line style
+pre_lines <- plot_tracking %>% filter(phase == "Pre-throw")
+post_lines <- plot_tracking %>% filter(phase == "Ball in air")
+
+# Compute field coordinate bounds with 5-yard padding on all sides
+x_range <- range(c(plot_tracking$x, ball_x), na.rm = TRUE)
+y_range <- range(c(plot_tracking$y, ball_y), na.rm = TRUE)
+padding_x <- 5
+padding_y <- 5
+
+# Render full-play spatial trajectory chart
+ggplot() +
+  # Pre-throw routes (dotted)
+  geom_path(
+    data = pre_lines,
+    aes(x = x, y = y, group = nfl_id, color = unit, linetype = "Pre-throw"),
+    linewidth = 1) +
+  # Ball-in-air pursuit paths (solid)
+  geom_path(
+    data = post_lines,
+    aes(x = x, y = y, group = nfl_id, color = unit, linetype = "Ball in air"),
+    linewidth = 1) +
+  # Ball landing point
+  geom_point(
+    aes(x = ball_x, y = ball_y, shape = "Ball landing"),
+    color = "hotpink", size = 4, stroke = 1.3) +
+  # Team colors
+  scale_color_manual(
+    name = "Team",
+    values = c("Offense" = "#E69F00", "Defense" = "#56B4E9")) +
+  # Line types for play phase
+  scale_linetype_manual(
+    name = "Play Phase",
+    values = c("Pre-throw" = "dotted", "Ball in air" = "solid")) +
+  # Shape for ball landing marker
+  scale_shape_manual(
+    name = "",
+    values = c("Ball landing" = 4)) +
+  coord_cartesian(
+    xlim = c(x_range[1] - padding_x, x_range[2] + padding_x),
+    ylim = c(y_range[1] - padding_y, y_range[2] + padding_y)) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+    legend.position = "bottom") +
+  labs(
+    title = "Full Play Visualization: Pre-throw + Ball-in-air Tracking",
+    subtitle = paste0("Game ", g_id, ", Play ", p_id, " | WR: ", wr_id, " | Primary DB: ", db_final),
+    x = "Field X (Yards)",
+    y = "Field Y (Yards)")
+```
+
+# Model Training & Out-of-Sample Cross-Validation
+
+To prepare the cleaned dataset for model training, we convert categorical alignment and route descriptors into binary indicator columns using one-hot encoding (`model.matrix()`). This produces a purely numeric predictor matrix suitable for input into gradient boosted tree algorithms and extract the outcome variable `caught` as the binary outcome vector $y \in \{0, 1\}$ for supervised model training.
+
+```{r}
+#| code-summary: "Expand to view design matrix"
+# One-hot encode categorical predictors and create a numeric feature matrix
+x_matrix <- model.matrix(~ distance_to_ball + 
+                           flight_time + 
+                           speed_at_release + 
+                           min_def_separation + 
+                           receiver_alignment + 
+                           route_of_targeted_receiver, 
+                         data = valid_TR_clean)[, -1] #drop intercept column
+
+# Extract binary response vector (1 = caught, 0 = incomplete)
+y <- valid_TR_clean$caught
+```
+
+To estimate catch probability, we train an **XGBoost** (`binary:logistic`) classifier, a gradient boosted decision tree algorithm widely used in sports analytics for its ability to capture non-linear relationships and multi-feature interaction effects. The design matrix and outcome variable are passed into an optimized **DMatrix** structure.
+
+Standard random cross-validation splits individual plays randomly across training and validation sets, which risks allowing game-specific patterns, to leak across splits. To ensure genuine out-of-sample evaluation, we partition the dataset using **5-Fold Group Cross-Validation** grouped by **`game_id`**, guaranteeing that plays from the same matchup resides strictly within either the training partition or the validation fold
+
+```{r}
+#| code-summary: "Expand to view DMatrix setup and game-grouped fold construction"
+# Package predictors and labels into an optimized XGBoost DMatrix object
+dtrain <- xgb.DMatrix(data = x_matrix, label = y)
+
+# Construct 5 Group K-Folds partitioned strictly by game_id
+# 1. Extract vector of every distinct game_id
+unique_games <- unique(valid_TR_clean$game_id)
+
+# 2. Randomly assign each unique game to one of 5 folds in equal proportions
+game_fold_map <- tibble(game_id = unique_games,
+                        fold = sample(rep(1:5, length.out = length(unique_games))))
+
+# 3. Map the game-level fold assignments back to every play row
+fold_assignments <- valid_TR_clean %>%
+  select(game_id) %>%
+  left_join(game_fold_map, by = "game_id") %>%
+  pull(fold)
+
+# 4. Group row indices into list of integer vectors (one per fold) formatted for xgb.cv(folds = ...)
+folds_list <- split(seq_len(nrow(valid_TR_clean)), fold_assignments)
+```
+
+We configure the model with a `binary:logistic` objective so outputs map directly to calibrated probabilities in $[0, 1]$, and optimize against **log-loss**, a proper scoring rule that heavily penalizes confident yet incorrect probability estimates. Using `xgb.cv()`, trees are built sequentially, with each round correcting residual errors from prior trees, while **early stopping (`early_stopping_rounds = 20`)** automatically halts training once out-of-sample validation log-loss stops improving, preventing overfitting.
+
+```{r}
+#| code-summary: "Expand to view 5-fold cross validation"
+# Define gradient boosted tree hyperparameters for binary probability estimation
+params <- list(objective = "binary:logistic", # Outputs calibrated probabilities in [0, 1]
+               eval_metric = "logloss")       # Penalizes confident misclassifications
+
+# Run 5-fold game-grouped cross-validation and retain out-of-fold predictions
+cv_results <- xgb.cv(params = params,
+                     data = dtrain,
+                     nrounds = 300,
+                     folds = folds_list,
+                     early_stopping_rounds = 20,
+                     prediction = TRUE,
+                     verbose = FALSE)
+
+# Safely retrieve the optimal boosting iterations
+best_nrounds <- cv_results$early_stop$best_iteration
+if (is.null(best_nrounds) || length(best_nrounds) == 0) {
+  best_nrounds <- which.min(cv_results$evaluation_log$test_logloss_mean)}
+```
+
+```{r}
+#| echo: false
+cat("Optimal Boosting Iterations:", best_nrounds, "\n")
+cat("Best Out-of-Sample CV Log-Loss:", round(min(cv_results$evaluation_log$test_logloss_mean), 4), "\n")
+```
+
+Setting `prediction = TRUE` inside `xgb.cv()` returns unbiased **out-of-fold validation predictions** (`cv_results$pred`), meaning each play's predicted catch probability is generated by a model that never saw that game during training. These out-of-fold estimates are used to compute **Catch Probability Added (CPA)** and evaluate model calibration and ROC-AUC honestly. Finally, we fit `xgb_model` across the full dataset using the optimal boosting iteration count (`best_nrounds`) to power downstream SHAP interpretability and inference on unseen plays.
+
+```{r}
+#| code-summary: "Expand to view CPA computation and final model training"
+# Extract out-of-fold predictions safely across xgboost package versions
+oof_preds <- cv_results$cv_predict$pred
+if (is.null(oof_preds)) {
+  oof_preds <- cv_results$pred}
+
+# Store out-of-fold catch probabilities
+valid_TR_clean$catch_prob <- as.numeric(oof_preds)
+
+# Compute Catch Probability Added (CPA = Actual - Expected)
+valid_TR_clean$cpa <- valid_TR_clean$caught - valid_TR_clean$catch_prob
+
+# Train final XGBoost model on full dataset using optimal number of boosting rounds
+xgb_model <- xgb.train(params = params, data = dtrain, nrounds = best_nrounds)
+```
+
+# Practical Applications: Catch Probability Added (CPA)
+
+## Evaluating Target Difficulty & Play Execution
+
+The model’s prediction output represents the estimated likelihood $[0, 1]$ that the receiver completes the pass given the spatial configuration, timing constraints, route context, and movement characteristics present at the moment of the throw. By comparing actual catch outcomes ($0$ or $1$) against out-of-fold predicted catch probabilities, we define **Receptions Over Expected (ROE)** or **Catch Probability Added (CPA)**:
+
+$$\text{CPA}_i = \text{Caught}_i - \widehat{P}(\text{Catch}_i)$$
+
+A positive CPA indicates that a receiver completed a pass above expectation (e.g., securing a contested throw with $\widehat{P} = 0.35$ yields $\text{CPA} = +0.65$), whereas a negative CPA highlights missed opportunities on high-percentage targets.
+
+```{r}
+#| echo: false
+valid_TR_clean %>%
+  select(game_id, play_id, route_of_targeted_receiver, caught, catch_prob, cpa) %>%
+  head(10) %>%
+  kable(
+    digits = 3,
+    col.names = c("Game ID", "Play ID", "Route Type", "Caught", "Catch Prob", "CPA (ROE)"))
+```
+
+The sample table above demonstrates how the model contextualizes target difficulty:
+
+- **High-Probability Completions:** Routine underneath concepts like Play `219` (`HITCH`, $\widehat{P} = 0.847$) and Play `530` (`OUT`, $\widehat{P} = 0.839$) receive high baseline expectations, yielding modest positive CPA (`+0.153` and `+0.161`) when completed.
+
+- **Difficult Contested Targets:** Tighter downfield routes like Play `101` (`CORNER`, $\widehat{P} = 0.348$) reflect lower baseline odds, so an incompletion carries a smaller penalty (`-0.348`) than dropping a high-probability throw like Play `713` (`OUT`, $\widehat{P} = 0.688$, $\text{CPA} = -0.688$).
+
+## Route-Based Performance Summary
+
+Aggregating expected catches and cumulative Catch Probability Added ($\text{CPA}$) across route concepts reveals how well receivers execute relative to baseline scheme difficulty. Notice the distinction between **expected completion rate (`Avg Catch Prob`)**, which measures how favorable a route's typical spacing, throw distance, and coverage look at release, and **Total CPA**, which captures whether receivers actually converted those opportunities above or below expectation.
+
+```{r}
+#| code-summary: "Expand to view route-level efficiency summary"
+# Create route perfomance table
+route_perf <- valid_TR_clean %>%
+  # Group plays by targeted receiver's route type
+  group_by(route_of_targeted_receiver) %>%
+  # Aggregate volume, actual catches, expected catches (sum of out-of-fold catch_prob), and CPA
+  summarise(targets = n(),
+            actual_catches = sum(caught),
+            expected_catches = sum(catch_prob),
+            total_cpa = sum(cpa),
+            avg_catch_prob = mean(catch_prob),
+            completion_pct = mean(caught),
+            .groups = "drop") %>%
+  # Filter out rare route types (fewer than 10 targets) to avoid noisy averages
+  filter(targets >= 10) %>%
+  # Sort routes from highest to lowest cumulative CPA
+  arrange(desc(total_cpa))
+
+# Render formatted route-level efficiency summary table
+kable(route_perf, 
+      digits = 3, 
+      col.names = c("Route", "Targets", "Catches", "Exp. Catches", "Total CPA", "Avg Catch Prob", "Comp %"))
+```
+
+#### What the Route Table Shows:
+
+- **High-Value Breaking & Perimeter Routes (`OUT`, `CROSS`, `FLAT`):** `OUT` (`+19.251` CPA across `2,214` targets) and `CROSS` (`+18.970` CPA across `1,496` targets) generate the largest positive catch surplus, showing that receivers consistently finish crisp breaks into open windows at a slightly higher rate than release geometry alone predicts (`0.696` vs. `0.688` for `OUT`, and `0.709` vs. `0.697` for `CROSS`). `FLAT` routes also post strong positive cumulative CPA (`+13.996`) on high volume (`1,983` targets) with an `85.0%` completion rate.
+
+- **High-Difficulty Vertical & Dig Concepts (`GO`, `POST`, `IN`):** `GO` routes carry the lowest average catch probability (`0.423`), reflecting deep downfield distance and tight coverage, and finish with `-10.446` CPA (`581` catches vs. `591.446` expected). Meanwhile, `IN` routes (`-25.891` CPA) and `POST` routes (`-15.107` CPA) fall noticeably short of model expectations (`60.0%` vs. `62.3%` on `IN` routes; `55.0%` vs. `57.0%` on `POST` routes), pointing to traffic in the middle of the field and late defensive closing speed after release.
+
+## Receiver Leaderboard by Catch Probability Added (CPA)
+
+To translate play-level probabilities into actionable scouting and player-evaluation insights, we rank individual targeted receivers (`nfl_id`, joined with player names from `prepass`) by cumulative **Catch Probability Added (CPA)** among high-volume targets (minimum `25` targets). Ranking by `Total CPA` rewards both **efficiency per target** (`CPA / Target`) and **sustained volume**, separating receivers who consistently beat coverage expectations from those who simply accumulate high target counts on easy throws.
+
+```{r}
+#| code-summary: "Expand to view top receivers by Catch Probability Added"
+# Build lookup table mapping each nfl_id to a player_name
+player_names <- prepass %>%
+  filter(!is.na(nfl_id), !is.na(player_name)) %>%
+  distinct(nfl_id, player_name)
+
+# Attach player names and aggregate catch performance and CPA per receiver
+player_cpa <- valid_TR_clean %>%
+  left_join(player_names, by = "nfl_id") %>%
+  group_by(nfl_id, player_name) %>%
+  summarise(
+    targets = n(),
+    catches = sum(caught),
+    exp_catches = sum(catch_prob),
+    total_cpa = sum(cpa),
+    cpa_per_target = mean(cpa),
+    avg_target_diff = mean(catch_prob),
+    .groups = "drop"
+  ) %>%
+  # Filter out receivers with under 25 targets so ranking reflect consistent sample sizes
+  filter(targets >= 25) %>%
+  # Rank receivers by total Catch Probability Added and keep the top 10
+  arrange(desc(total_cpa)) %>%
+  head(10)
+
+# Render formatted top 10 reciever table
+kable(player_cpa %>% select(-nfl_id),
+      digits = 3,
+      col.names = c("Receiver", "Targets", "Catches", "Exp. Catches", "Total CPA", "CPA / Target", "Avg Catch Prob"))
+```
+
+#### What the Receiver Leaderboard Shows:
+
+- **Volume + Efficiency Leaders:** **CeeDee Lamb** leads the group in total CPA (`+17.808` across `165` targets, `125` actual catches vs. `107.192` expected), combining heavy target volume with a strong `+0.108` CPA per target.
+
+- **High Per-Target Overperformers:** **Nico Collins** (`+0.130` CPA/target; `+11.197` total CPA on `86` targets) and **Brandon Aiyuk** (`+0.127` CPA/target; `+12.531` total CPA on `99` targets) post the highest per-target catch efficiency among the top 10, converting difficult targets (`0.626` and `0.621` average catch probability) well above baseline expectations.
+
+- **Contextualizing Catch Rates:** Notice how receivers with higher average catch probabilities—such as **Evan Engram** (`0.728` average catch prob, `91` catches, `+7.281` total CPA) and **T.J. Hockenson** (`0.709` average catch prob, `91` catches, `+7.304` total CPA)—still add meaningful value above expectation, while the model ensures they aren't overcredited simply for seeing higher-percentage targets.
+
+# Model Diagnostics & Validation
+
+## Model Calibration
+
+A well-calibrated probabilistic model ensures that plays assigned a 70% predicted catch probability result in an empirical completion rate near 70%. The calibration plot visualizes how well the model’s predicted catch probabilities align with actual catch outcomes. Each point on the curve below represents a 10% probability bin, comparing the mean predicted probabilities against observed catch rates.
+
+```{r}
+#| code-summary: "Expand to view calibration plot generation"
+# Group predictions into 10% probability bins to compare predicted vs. actual completion rates
+calib_df <- valid_TR_clean %>%
+  mutate(bin = cut(catch_prob, breaks = seq(0, 1, 0.1), include.lowest = TRUE)) %>%
+  group_by(bin) %>%
+  summarise(mean_pred = mean(catch_prob),
+            actual_rate = mean(caught),
+            n = n(),
+            .groups = "drop")
+
+# Plot reliability (calibration) curve against the 45-degree ideal benchmark line
+ggplot(calib_df, aes(x = mean_pred, y = actual_rate)) +
+  # Plot perfect calibration benchmark
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
+  # Plot model calibration curve
+  geom_point(aes(size = n), color = "blue") +
+  geom_line(color = "blue", size = 1.2) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  theme_minimal(base_size = 13) +
+  labs(title = "Out-of-Sample Catch Probability Model Calibration",
+       subtitle = "Dashed line represents perfect probability calibration",
+       x = "Mean Predicted Catch Probability",
+       y = "Empirical Completion Rate",
+       size = "Play Count")
+```
+
+Across the probability spectrum, the curve tracks closely along the 45-degree diagonal benchmark. indicating that the model is generally well calibrated: plays assigned higher predicted probabilities indeed result in higher observed catch rates. Alignment is particularly tight across the high-volume intermediate range ($0.45$ to $0.85$), while slight deviations at the extreme tails reflect small sample sizes and inherent on-field variance.
+
+## ROC Curve & Area Under Curve (AUC)
+
+While calibration verifies probability accuracy, a classifier must also separate completed passes from incompletions across all decision thresholds. We construct a **Receiver Operating Characteristic (ROC) curve**, which shows how a binary classifier performs across all classification thresholds, and compute the **Area Under the Curve (AUC)**. Plotting the **True Positive Rate** or sensitivity (the proportion of actual catches correctly identified as likely completions) against the **False Positive Rate** or $1 - \text{specificity}$ (the proportion of incompletions mistakenly assigned high catch probabilities) across thresholds from $0$ to $1$.
+
+The AUC equals the probability that a randomly chosen positive example receives a higher score than a randomly chosen negative one:
+
+- $\text{AUC} = 0.50$**:** Random guessing (represented by the diagonal reference line).
+
+- $\text{AUC} = 1.00$**:** Perfect separation between catches and incompletions.
+
+```{r}
+#| code-summary: "Expand to view ROC and AUC calculation"
+# Compute ROC curve and Area Under the Curve (AUC) to measure classification discrimination
+roc_obj <- roc(valid_TR_clean$caught, valid_TR_clean$catch_prob)
+```
+
+```{r}
+#| echo: false
+# Print ROC-AUC Score
+cat("Out-of-Sample ROC-AUC Score:", round(auc(roc_obj), 4), "\n")
+```
+
+The model achieves an out-of-sample **AUC of 0.7619**, indicating strong discriminatory power. Given one randomly selected completed pass and one randomly chosen incomplete pass, the model assigns a higher predicted catch probability to the completed pass over **76% of the time**.
+
+```{r}
+#| echo: false
+# Render ROC curve visualization
+ggroc(roc_obj, color = "blue", linewidth = 1.3) +
+  geom_abline(intercept = 1, slope = 1, linetype = "dashed", color = "gray") +
+  theme_minimal(base_size = 13) +
+  labs(title = paste0("Out-of-Sample ROC Curve (AUC = ", round(auc(roc_obj), 4), ")"),
+       subtitle = "Evaluated on game-grouped 5-fold cross-validation predictions",
+       x = "Specificity",
+       y = "Sensitivity")
+```
+
+The bow of the blue curve toward the upper-left corner confirms that spatial positioning, ball-flight duration, release speed, and initial defender separation capture substantial signal separating high-percentage throws from contested or low-probability attempts, even before accounting for post-throw ball-tracking adjustments or individual receiver hands.
+
+# Model Interpretability: SHAP Analysis
+
+Tree-based gradient boosting models, like XGBoost, capture complex, non-linear interactions across spatial and contextual variables, often operating as "black boxes." Standard tree-split importance metrics identify which variables the model relies on most, but fail to answer two critical questions: **in what direction** does a feature push catch probability, and **how strongly** does it affect individual plays?
+
+To bridge this gap between predictive accuracy and coaching interpretability, we apply **SHAP (SHapley Additive exPlanations)**. Rooted in cooperative game theory, SHAP treats each feature on a play as a contributor to the difference between that specific play's predicted catch log-odds and the baseline dataset average. By evaluating all possible feature combinations, SHAP assigns every variable a fair, additive attribution score for every single pass attempt:
+
+- **Positive SHAP values (**$> 0$**):** Increase the estimated probability of a catch relative to the league baseline.
+
+- **Negative SHAP values (**$< 0$**):** Decreases the estimated probability of a catch relative to the league baseline.
+
+- **Magnitude (**$\vert{}\text{SHAP}\vert{}$**):** Quantifies the strength of that variable's influence on the final prediction.
+
+In the beeswarm summary plot below, features are ranked vertically from top to bottom by their overall mean impact. Each dot represents an individual targeted pass, positioned horizontally by its SHAP value and colored by the actual feature value (from low to high). This view allows analysts and coaches to immediately verify whether the model has learned sound football mechanics, such as tighter defender separation (`min_def_separation`) or longer downfield air travel (`distance_to_ball`) consistently pulling catch probability downward, while also revealing non-linear threshold effects that global importance bar charts obscure.
+
+```{r}
+#| code-summary: "Expand to view SHAP values computation"
+# 1. Calculate per-observation SHAP values to quantify feature directionality and magnitude
+shap_values <- shap.values(
+  xgb_model = xgb_model, 
+  X_train = as.matrix(x_matrix))
+
+# 2. Reshape SHAP contributions into long format for the top 8 most influential features
+shap_long <- shap.prep(
+  shap_contrib = shap_values$shap_score,
+  X_train = as.matrix(x_matrix),
+  top_n = 8)
+
+# 3. Render SHAP beeswarm summary plot
+shap.plot.summary(shap_long)
+```
+
+### Key Analytical Takeaways:
+
+1.  **Target Distance (`distance_to_ball`**, **Mean \|SHAP\|: 0.589)**: Emerges as the strongest predictor in the model. Short distances to the landing spot (yellow cluster on the right) consistently boost predicted catch probability, whereas long downfield distances at release (purple tail extending left past $-2.5$) sharply penalize completion likelihood.
+
+2.  **Defensive Separation (`min_def_separation`**, **Mean \|SHAP\|: 0.455)**: Tight coverage at release (yellow tail stretching left toward $-2.7$) drastically reduces catch probability, while open separation (purple dots on the right) provides a steady positive lift.
+
+3.  **Speed at Release (`speed_at_release`**, **Mean \|SHAP\|: 0.141)**: Exerts a smaller, non-linear contextual effect. While higher release speeds (purple) often contribute a modest positive push into open space, high-speed vertical momentum combined with tight downfield coverage can also produce negative SHAP values when receivers have less room to adjust to the throw.
+
+4.  **Ball Flight Time (`flight_time`**, **0.067) & Route Context (**Route/Alignment indicators: **0.019–0.038):** Play duration and pre-snap/route indicators provide secondary situational adjustments.
+
+# Limitations & Future Work
+
+While this framework provides a robust probabilistic model for pass completion difficulty, several domain-specific opportunities remain for expansion to build a more holistic and predictive framework for pass-play evaluation:
+
+1.  **Defensive Assignment Matching**: Current separation calculations evaluate the nearest defensive coverage player at pass release. This method can fail when the defense switches assignments or brackets the receiver. In those cases, the “nearest defender” might not be the defender actually responsible for coverage, introducing noise into key features. Applying sequence clustering or machine-learning coverage identification could track exact defender responsibility across dynamic zone hand-offs.
+
+2.  **Kinematic Vectors & Tactical Context:** While the current feature set captures scalar spatial dynamics, it treats players as point particles and omits both directional body mechanics and broader schematic context. Integrating player body orientation angles ($\theta_{\text{orient}}$) alongside relative velocity vectors ($\vec{v}_{\text{rel}}$) between the receiver, defender, and ball trajectory would allow the model to isolate contested-catch mechanics such as back-shoulder adjustments, blind-spot tracking, and high-pointing scenarios. Beyond individual kinematics, enriching the model with tactical and situational layers, including multi-receiver route combinations, defensive coverage shells, down-and-distance leverage, and player-level skill priors, would better represent the full strategic complexity of an NFL passing play.
+
+3.  **Multi-Season Training**: The dataset is limited to plays where tracking information is complete and clean within one season. This filtering may bias the sample toward well structured routes and exclude atypical or chaotic plays, which may limit the model's ability to generalize across all passing situations. Expanding the tracking pipeline across multi-season datasets will refine probability bounds for rare routes (e.g., Wheel, Sluggo) and extreme deep-pass scenarios, enabling more robust estimation.
+
+# Conclusion
+
+By combining spatial geometry, defensive coverage metrics, and tree-based machine learning, this project transforms raw player coordinate feeds into actionable football analytics. Estimating baseline pass difficulty through **Catch Probability** and quantifying receiver skill through **Receptions Over Expected (ROE)** provides NFL teams with a robust, context-aware foundation for player evaluation and strategic play design.

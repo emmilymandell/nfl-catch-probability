@@ -1,0 +1,460 @@
+---
+title: "NFL Big Data Bowl: Predicting Catch Probability"
+format: html
+editor: visual
+---
+
+## Executive Summary
+
+Passing plays are among the most important and exciting parts of football, yet they are also some of the hardest to analyze. Whether a receiver catches a pass depends on a combination of timing, positioning, route design, and defensive pressure. With modern tracking data, every player’s movements can now be measured several times per second, opening the door for teams and analysts to better understand what contributes to a successful pass. The goal of this project is to use those data to build a model that estimates the probability that a targeted receiver will catch a pass on any given play. 
+
+Using tracking data from the NFL Big Data Bowl, we focused on all plays where a receiver was specifically targeted. For each of these plays, we identified two important moments: the frame when the quarterback released the football and the frame when the ball arrived at the receiver. Using these timestamps, we computed several features that describe the difficulty and context of the catch attempt—for example, how far the receiver was from the landing spot of the ball, how fast the receiver was moving at the time of the throw, how long the ball was in the air, and what alignment and route the receiver ran. These variables capture both physical demands and strategic design of the play. 
+
+We then used these features to train a predictive model that outputs a “catch probability” for each targeted pass. The model we selected, XGBoost, is commonly used in sports analytics because it handles non-linear relationships well and performs strongly with mixed numerical and categorical data. After training, the model learned patterns consistent with football intuition: receivers who start closer to the ball’s landing point, move faster at the time of the throw, or run certain types of routes tend to have higher chances of securing the catch. The model successfully assigns probabilities that reflect the relative difficulty of different pass attempts. 
+
+This kind of catch probability model has several practical uses. Coaches can use it to evaluate whether an incomplete pass was the result of poor positioning, route choice, or defensive pressure. Analysts can compare players more fairly by adjusting for the difficulty of their targets. Teams can use these probabilities to evaluate play design, quantify receiver effectiveness, and identify areas for improvement.
+
+While the current model focuses on core spatial and contextual features, it can be expanded in the future to incorporate a fuller picture of player movement and defensive pressure. Such enhancements would allow even more precise evaluations of pass difficulty. Even in its present form, however, the model shows how modern tracking data can deepen our understanding of passing plays and provide actionable insights for coaching, player evaluation, and strategic decision-making.
+
+```{r}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center",
+  fig.width = 8, fig.height = 5, dpi = 300)
+knitr::opts_knit$set(root.dir = "~/Downloads/STAT479 Project 3 Data")
+```
+
+## Introduction
+
+Passing plays represent one of the most dynamic and strategically important components of modern American football. With the increasing availability of detailed player-tracking data, analysts now have the opportunity to quantify aspects of receiver performance and play difficulty that were previously unobservable. This project focuses on developing a catch probability model using NFL Big Data Bowl tracking data. Specifically, we aim to predict whether a targeted receiver will complete a pass based on spatial, temporal, and contextual features computed at and around the moment the ball is thrown. The objective is to construct a model that captures the underlying physical and strategic factors associated with successful receptions, while providing interpretable insights that can support coaching decisions, player evaluation, and play design analysis.
+
+```{r}
+#| echo: false
+#| results: "hide"
+#| message: false
+#| warning: false
+library(readr)
+library(dplyr)
+library(purrr)
+library(xgboost)
+library(ggplot2)
+library(tibble)
+```
+
+## **Data Preparation and Dataset Construction**
+
+The pre-pass tracking data contain the locations, speed, orientation, and movement characteristics of all players up to the exact frame in which the quarterback releases the football. These data describe the spatial configuration of the offense and defense at the moment the pass begins—information that is crucial for understanding timing, route development, and initial leverage. In contrast, the post-pass tracking data record player positions and movement while the ball is in the air, capturing how the targeted receiver and defenders respond during the ball-flight phase. Together, these two datasets allow us to reconstruct the full temporal structure of each passing play by identifying the release frame, the arrival frame, and the movement patterns in between. This alignment forms the foundation for constructing catch-relevant features such as distance to the landing point, route context, separation dynamics, and timing variables.
+
+```{r}
+#setwd("~/Downloads/STAT479 Project 3 Data")
+input_files <- 
+  list.files("114239_nfl_competition_files_published_analytics_final/train",
+             pattern = "input_2023", 
+             full.names = TRUE)
+
+prepass <- map_df(input_files, read_csv)
+
+output_files <- 
+  list.files("114239_nfl_competition_files_published_analytics_final/train",
+             pattern = "output_2023", 
+             full.names = TRUE)
+
+postpass <- map_df(output_files, read_csv)
+```
+
+\
+The first step in linking route behavior to catch outcomes is to reliably identify the targeted receiver in each play. Using the pre-pass tracking data, we isolate all players labeled as Targeted Receiver, retaining their game and play identifiers, player ID, and the ball’s intended landing coordinates. This provides a list of candidate passing plays in which a clear target exists. However, not every targeted receiver has complete ball-flight tracking data, so we further validate these plays by matching them with the post-pass dataset. The post-pass records confirm whether the targeted receiver appears in ball-flight tracking, ensuring that both pre-throw and in-flight movement information is available. The resulting dataset, ‘valid_TR’, contains only plays where the targeted receiver can be fully tracked throughout the pass, forming the core set of observations used in subsequent feature construction and modeling.
+
+```{r}
+targeted_receivers <- prepass %>%
+  filter(player_role == "Targeted Receiver") %>%
+  select(game_id, play_id, nfl_id, ball_land_x, ball_land_y) %>%
+  distinct()
+
+##receiver also appear in post-pass tracking
+valid_output <- postpass %>%
+  distinct(game_id, play_id, nfl_id)
+
+valid_TR <- targeted_receivers %>%
+  inner_join(valid_output, by = c("game_id", "play_id", "nfl_id"))
+```
+
+To reconstruct the temporal structure of each passing play, we identify two key frames: the moment the ball is released and the moment it arrives at the targeted receiver. Using the pre-pass tracking data, we determine the release frame by selecting the final frame recorded before the throw for each play, which corresponds to the quarterback’s last tracked moment with the ball. This frame marks the starting point of the ball’s flight and the beginning of the receiver–defender interaction that influences catch probability. Similarly, the post-pass tracking data allow us to compute the arrival frame—the final frame in which the targeted receiver appears before the tracking for that play ends. This typically corresponds to the moment the ball is caught or reaches the receiver’s vicinity. By merging these two timing markers back into the validated targeted-receiver dataset, each play is equipped with precise temporal boundaries that define the ball-flight window. This alignment is essential because all subsequent movement-based features (such as flight time, separation evolution, defensive closing speed, and route-space interaction) depend on accurately identifying the interval between release and arrival.
+
+```{r}
+release_frame <- prepass %>%
+  group_by(game_id, play_id) %>%
+  summarise(release_frame = max(frame_id))
+
+valid_TR <- valid_TR %>%
+  left_join(release_frame, by = c("game_id", "play_id"))
+
+
+arrival_frames <- postpass %>%
+  group_by(game_id, play_id, nfl_id) %>%
+  summarise(arrival_frame = max(frame_id), .groups = "drop")
+
+valid_TR <- valid_TR %>%
+  left_join(arrival_frames, by = c("game_id", "play_id", "nfl_id"))
+```
+
+To connect player movement with actual play outcomes, we integrate the supplementary Big Data Bowl play-level dataset, which provides contextual annotations not present in the tracking data. This includes the official result of each pass—whether the targeted receiver successfully completed the catch—as well as two categorical descriptors that characterize the offensive design: the receiver’s pre-snap alignment and the specific route the targeted receiver was assigned to run. By merging these fields into our targeted-receiver dataset, each play is enriched with both a binary outcome variable (caught) and structural offensive information that influences separation, timing, and defensive leverage. Incorporating alignment and route type is especially important because receivers experience different spatial constraints and defensive responses depending on whether they line up wide, in the slot, or in a stacked formation, and because route choice fundamentally shapes movement patterns during the ball-flight phase. These contextual variables form an essential part of the feature set used to model catch probability, enabling the learning algorithm to distinguish movement patterns that arise from play design rather than solely from physical execution.
+
+```{r}
+#Read in the supplementary data and combine data frames so we can see if the pass was complete or not
+
+plays <- read_csv("BDB2026_supplementary_data.csv")
+
+valid_TR <- valid_TR %>%
+  left_join(plays %>% select(game_id, play_id, pass_result), by = c("game_id", "play_id")) %>%
+  mutate(caught = ifelse(pass_result == "C", 1, 0))
+
+
+valid_TR <- valid_TR %>%
+  left_join(plays %>% select(game_id, play_id, receiver_alignment, route_of_targeted_receiver),
+            by = c("game_id", "play_id"))
+```
+
+## **Feature Engineering**
+
+### **Spatial and Timing Variables**
+
+To quantify the physical difficulty of each catch attempt, we derive key spatial and temporal features using the player tracking data and the previously identified release and arrival frames. We first merge the release-frame information into the pre-pass dataset, allowing us to isolate the targeted receiver’s exact on-field coordinates at the moment the quarterback releases the ball. By filtering to rows where the frame ID matches the release frame, we extract each receiver’s release-position (x,y)(x, y)(x,y) and attach these coordinates to each validated target play.
+
+Using this release location and the known landing point of the football, we compute the straight-line distance the receiver must cover to reach the catch point. This distance captures route depth and timing difficulty, reflecting how far the receiver must travel during the ball’s flight. In addition, we compute the flight time for each play as the difference between the arrival frame and the release frame, which represents the total duration that the ball remains in the air. This time window defines how long both the receiver and defenders have to adjust their movement before the catch point. Together, these engineered features provide essential geometric and temporal information that characterizes the structure of each pass and supports the estimation of catch probability.
+
+```{r}
+#Start getting categories to compute the trajectory
+
+prepass_with_release <- prepass %>%
+  left_join(release_frame, by = c("game_id", "play_id"))
+
+
+release_positions <- prepass_with_release %>%
+  filter(frame_id == release_frame) %>%
+  select(game_id, play_id, nfl_id, x, y)
+
+valid_TR <- valid_TR %>%
+  left_join(release_positions, by = c("game_id", "play_id", "nfl_id")) %>%
+  mutate(distance_to_ball = sqrt((ball_land_x - x)^2 + (ball_land_y - y)^2), flight_time = arrival_frame - release_frame)
+```
+
+### **Receiver Speed at the Moment of Release**
+
+In addition to spatial and timing-based characteristics, the receiver’s physical momentum at the moment the ball is thrown plays a central role in determining catch success. To capture this dynamic component, we merge the release-frame identifier into the pre-pass tracking dataset and extract each targeted receiver’s recorded speed at that precise instant. By filtering to rows where the frame ID equals the release frame, we obtain the receiver’s instantaneous movement speed, which becomes the variable speed_at_release. This measure reflects how aggressively the receiver was moving into the route at the start of the ball’s flight and influences their ability to accelerate, separate from defenders, and arrive at the catch point on time. Incorporating this variable into the modeling dataset helps quantify athlete explosiveness and route momentum, two performance factors strongly associated with pass completion outcomes.
+
+```{r}
+#Calculate the speed of the plays
+
+prepass_with_release <- prepass %>%
+  left_join(release_frame, by = c("game_id", "play_id"))
+
+
+speed_data <- prepass_with_release %>%
+  filter(frame_id == release_frame) %>%
+  select(game_id, play_id, nfl_id, speed_at_release = s)
+
+valid_TR <- valid_TR %>%
+  left_join(speed_data, by = c("game_id", "play_id", "nfl_id"))
+```
+
+## **Data Cleaning and Preparation (of Categorical Variables)**
+
+Before constructing the predictive model, we prepare the dataset by ensuring that categorical variables are correctly encoded and that observations are complete. The supplementary data provide two contextual descriptors—receiver alignment and route type—which reflect offensive structure and route design. These fields are explicitly converted into factor variables so that they will be treated as categorical predictors when the model matrix is constructed.
+
+Following this, we remove any observations with missing values in critical feature fields, including spatial distance, flight time, release speed, alignment, route type, or catch outcome. Because machine-learning algorithms such as XGBoost cannot natively handle missing entries in feature columns, this filtering step ensures that the analytic dataset is both clean and fully usable for model fitting. The resulting dataset, ‘valid_TR_clean’, contains only complete records with fully defined geometric, temporal, contextual, and outcome variables, forming a reliable basis for model estimation.
+
+```{r}
+# Ensure categorical variables are factors
+
+valid_TR$receiver_alignment <- as.factor(valid_TR$receiver_alignment)
+
+valid_TR$route_of_targeted_receiver <- as.factor(valid_TR$route_of_targeted_receiver)
+
+
+# Remove rows with missing values in required columns
+
+valid_TR_clean <- valid_TR %>%
+  filter(!is.na(distance_to_ball),
+         !is.na(flight_time),
+         !is.na(speed_at_release),
+         !is.na(receiver_alignment),
+         !is.na(route_of_targeted_receiver),
+         !is.na(caught))
+```
+
+To prepare the cleaned dataset for machine learning, we convert all predictors into a numerical format using a design matrix. Continuous variables—such as distance to the landing point, flight time, and speed at release—enter the model directly. In contrast, categorical variables including receiver alignment and route type must be transformed into binary indicator variables through one-hot encoding. The ‘model.matrix()’ function performs this transformation automatically, expanding each categorical field into a set of dummy variables while omitting the first level to avoid multicollinearity. This process produces a fully numeric predictor matrix, ‘x_matrix‘, suitable for input into gradient-boosted tree algorithms. The outcome variable, indicating whether the pass was caught, is extracted separately as y, forming the binary response for supervised model training.
+
+```{r}
+# Create design matrix with dummy variables
+
+x_matrix <- model.matrix(~ distance_to_ball + flight_time + speed_at_release + receiver_alignment + route_of_targeted_receiver, data = valid_TR_clean)[, -1]
+
+
+# Target variable
+
+y <- valid_TR_clean$caught
+
+
+#other packages needed to make the model
+
+library(xgboost)
+```
+
+## **Model Training**
+
+With the predictor matrix and target variable prepared, we train a supervised classification model using XGBoost, a gradient-boosted decision tree algorithm widely used in sports analytics for its ability to capture nonlinear relationships and interaction effects. The model is configured with a binary logistic objective, which estimates the probability that a targeted pass is completed. Log-loss is used as the evaluation metric because it penalizes confident but incorrect predictions, making it well-suited for probabilistic forecasting tasks. The design matrix and outcome variable are passed into an optimized DMatrix structure, and the model is trained for 200 boosting rounds. Each round iteratively improves prediction accuracy by correcting errors made in previous iterations, allowing the final model to learn complex patterns across spatial, temporal, and contextual features. The resulting trained classifier represents the core predictive engine of the catch probability estimation framework.
+
+```{r}
+dtrain <- xgb.DMatrix(data = x_matrix, label = y)
+
+params <- list(objective = "binary:logistic", eval_metric = "logloss")
+```
+
+## **Generating Catch Probability Predictions**
+
+After training the XGBoost classifier, we apply the model to the full analytic dataset to obtain a predicted probability of catch success for every targeted pass. The model’s output represents the estimated likelihood, ranging from 0 to 1, that the receiver completes the pass given the spatial configuration, timing constraints, route context, and movement characteristics present at the moment of the throw. These probabilistic predictions serve as the foundation for evaluating play difficulty, comparing receiver performance, and identifying situations where catch outcomes diverge from expectation. By attaching the predicted probabilities back to the cleaned dataset, we create a unified table linking each passing play to both its observed outcome and its model-estimated difficulty, enabling downstream analysis and interpretation.
+
+```{r}
+xgb_model <- xgb.train(params = params, data = dtrain, nrounds = 200)
+
+
+# Add player_role to postpass data
+
+player_roles <- prepass %>%
+  select(game_id, play_id, nfl_id, player_role) %>%
+  distinct()
+
+postpass_with_role <- postpass %>%
+  left_join(player_roles, by = c("game_id", "play_id", "nfl_id"))
+
+choose_plot_play <- function() {for (i in 1:nrow(valid_TR_clean)) 
+  {row <- valid_TR_clean[i, ]
+
+# extract both phases
+
+pp <- prepass %>% filter(game_id==row$game_id, play_id==row$play_id)
+
+po <- postpass %>% filter(game_id==row$game_id, play_id==row$play_id)
+
+# need reasonable number of frames
+
+if (nrow(pp) < 40 || nrow(po) < 30) next
+return(row)}
+
+stop("No valid play found")
+}
+
+example_play <- choose_plot_play()
+example_play
+
+g <- example_play$game_id
+
+p <- example_play$play_id
+
+wr <- example_play$nfl_id
+
+pre_df <- prepass %>% filter(game_id == g, play_id == p)
+
+post_df <- postpass_with_role %>% filter(game_id == g, play_id == p)
+
+ball_x <- pre_df$ball_land_x[1]
+
+ball_y <- pre_df$ball_land_y[1]
+
+# frame window for identification
+
+arr <- example_play$arrival_frame
+
+po_cut <- postpass_with_role %>%
+
+filter(game_id == g,
+
+play_id == p,
+
+frame_id <= arr)
+
+wr_traj <- po_cut %>% filter(nfl_id == wr)
+
+# first 5 ball-flight frames
+
+first_frames <- sort(unique(wr_traj$frame_id))[1:5]
+
+db_ids <- c()
+
+for (f in first_frames) {
+  wrpos <- po_cut %>% filter(frame_id==f, nfl_id==wr)
+  dbpos <- po_cut %>% filter(frame_id==f, player_role=="Defensive Coverage")
+  dbpos <- dbpos %>% mutate(dist = sqrt((x-wrpos$x)^2 + (y-wrpos$y)^2)) %>% arrange(dist)
+  db_ids <- c(db_ids, dbpos$nfl_id[1])
+}
+
+db_final <- as.numeric(names(which.max(table(db_ids))))
+
+player_roles <- prepass %>%
+  select(game_id, play_id, nfl_id, player_role) %>%
+  distinct()
+
+postpass_with_role <- postpass %>%
+  left_join(player_roles, by = c("game_id", "play_id", "nfl_id"))
+```
+
+```{r}
+
+g <- example_play$game_id
+
+p <- example_play$play_id
+
+wr <- example_play$nfl_id
+
+
+# 1. Pre-throw frames
+
+pre_df <- prepass %>%
+  filter(game_id == g, play_id == p) %>%
+  left_join(player_roles, by = c("game_id","play_id","nfl_id")) %>%
+  mutate(phase = "Pre-throw")
+
+
+# 2. Ball-in-air frames (postpass_with_role already has player_role)
+
+post_df <- postpass_with_role %>%
+  filter(game_id == g, play_id == p) %>%
+  mutate(phase = "Ball in air")
+
+plot_df <- bind_rows(pre_df, post_df)
+
+plot_df$unit <- ifelse(plot_df$player_role %in% c("Passer","Targeted Receiver","Other Route Runner"), "Offense","Defense")
+
+
+# Split by play phase
+pre_lines <- plot_df %>% filter(phase == "Pre-throw")
+
+post_lines <- plot_df %>% filter(phase == "Ball in air")
+
+# --- Legend helper data (must have numeric x,y to show legend) ---
+
+legend_df <- data.frame(x = c(ball_x + 100, ball_x + 100, ball_x + 100),
+                        y = c(ball_y + 100, ball_y + 90, ball_y + 80),
+                        phase = c("Pre-throw", "Ball in air", "Ball end location"))
+
+
+shape_values <- c(
+  "Pre-throw" = 15,
+  "Ball in air" = 16,
+  "Ball end location" = 4 # X shape
+)
+
+x_range <- range(plot_df$x)
+y_range <- range(plot_df$y)
+
+padding_x <- 5
+padding_y <- 5
+
+ggplot() +
+  # Pre-throw (dotted)
+  geom_path(
+    data = pre_lines,
+    aes(x=x, y=y, group=nfl_id, color=unit),
+    linetype = "dotted", size = 1, alpha = .5) +
+  # Ball-in-air (solid)
+  geom_path(
+    data = post_lines,
+    aes(x=x, y=y, group=nfl_id, color=unit),
+    linetype = "solid", size = 1.2, alpha = .8) +
+  # Ball landing point
+  geom_point(
+    aes(x = ball_x, y = ball_y, shape = "Ball end location"),
+    color = "hotpink", size = 4, stroke = 1.3) +
+  # Add dummy points for legend
+  geom_point(
+    data = legend_df,
+    aes(x = x, y = y, shape = phase),
+    color = "grey40", size = 4, show.legend = TRUE) +
+  # Legends
+  scale_color_manual(
+    name = "Team",
+    values = c("Offense"="#E69F00", "Defense"="#56B4E9")) +
+  scale_shape_manual(
+    name = "",
+    values = shape_values) +
+  coord_equal() +
+  coord_cartesian(
+    xlim = c(x_range[1] - padding_x, x_range[2] + padding_x),
+    ylim = c(y_range[1] - padding_y, y_range[2] + padding_y)) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.border = element_rect(color="black", fill = NA, size = 1),
+    legend.position = "bottom") +
+  labs(
+    title = "Full Play Visualization: Pre-throw + Ball-in-air Tracking",
+    subtitle = paste0("Game ", g, ", Play ", p, " | WR: ", wr, " | DB: ", db_final),
+    x = "Field X",
+    y = "Field Y")
+```
+
+```{r}
+#feature importance visualization
+importance_matrix <- xgb.importance(model = xgb_model)
+
+# Plot
+xgb.plot.importance(importance_matrix, top_n = 15)
+```
+
+The XGBoost feature‐importance plot reveals a clear hierarchy in the variables driving catch probability. Distance to the ball at release emerges as the dominant predictor, contributing roughly half of the total model importance. (This aligns strongly with football intuition: receivers who are initially closer to the eventual landing point face a far easier catch scenario, while throws requiring significant downfield adjustment or lateral movement are inherently lower percentage.)\
+
+The next two most influential features—speed at release and flight time—capture the timing and kinematic difficulty of the play. Higher receiver speed at the moment of the throw generally reflects favorable route positioning or early separation, both of which increase the likelihood of a successful catch. Conversely, longer flight times reduce catch probability, likely because they give defenders more time to close space and contest the reception.\
+
+Categorical football context variables, such as receiver alignment and route type, contribute meaningfully but to a lesser extent. Alignments like 3×1 and route concepts such as Flat, Go, and Out carry moderate importance, indicating that formation structure and route design influence catch likelihood but are secondary compared to geometric and timing factors. Lower‐impact route types (e.g., Slant, Post, Corner) still play a role but are comparatively less predictive once spatial and temporal features are accounted for.
+
+```{r}
+# Predict probabilities of current data
+valid_TR_clean$catch_prob <- predict(xgb_model, x_matrix)
+
+head(valid_TR_clean %>%
+       select(game_id, play_id, route_of_targeted_receiver, caught, catch_prob), 10)
+```
+
+The table above shows ten example predictions generated by the model. For each targeted pass, we display the game ID, play ID, the receiver’s route type, the actual catch result, and the model’s estimated probability of a successful catch.
+
+Overall, the model assigns high probabilities (typically 0.60–0.90) to many plays that were successfully caught, and much lower probabilities to some unsuccessful plays—for instance, the first row has a predicted probability of only 0.09 for an incomplete pass. This general pattern shows that the model captures meaningful relationships between route geometry, timing, and receiver–defender dynamics.
+
+However, the table also illustrates natural imperfections in the model: for example, the ninth row shows an incomplete pass with a relatively high predicted probability (0.68). Such cases highlight that while the model performs well on average, it does not perfectly classify every play—an expected outcome given the complexity and variability of real football scenarios.
+
+Together, these examples demonstrate both the strengths of the model and the inherent uncertainty in predicting catch outcomes from tracking data.
+
+```{r}
+calib_df <- valid_TR_clean %>%
+  mutate(bin = cut(catch_prob, breaks = seq(0,1,0.1), include.lowest = TRUE)) %>%
+  group_by(bin) %>%
+  summarise(mean_pred = mean(catch_prob),
+            actual_rate = mean(caught),
+            n = n())
+
+ggplot(calib_df, aes(x = mean_pred, y = actual_rate)) +
+  geom_point(size = 3, color = "#1f77b4") +
+  geom_line(color = "#1f77b4") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray40") +
+  coord_equal() +
+  theme_minimal(base_size = 14) +
+  labs(title = "Calibration Plot of Predicted Catch Probabilities",
+       x = "Average Predicted Probability",
+       y = "Actual Catch Rate")
+```
+
+The calibration plot visualizes how well the model’s predicted catch probabilities align with actual catch outcomes. Each point on the curve represents a probability bin (e.g., 0–0.1, 0.1–0.2, …), showing the average predicted probability on the x-axis and the empirical catch rate within that bin on the y-axis.
+
+Across most of the range, the plotted curve closely follows the 45-degree diagonal reference line, indicating that the model is generally well-calibrated: plays assigned higher predicted probabilities indeed result in higher observed catch rates.
+
+At very low predicted probabilities (below \~0.2), the actual catch rate is close to zero, suggesting the model is highly confident and correct about identifying likely incompletions. As predicted probabilities increase toward 0.6–0.9, the empirical catch rate rises sharply, showing that the model effectively distinguishes between moderately and highly favorable catch situations. The slight deviations from the diagonal—particularly around mid-range probabilities—reflect natural stochasticity in football outcomes and the relatively small sample size, but the overall upward trend demonstrates strong alignment between predictions and reality.
+
+Together, these diagnostic results indicate that the model not only captures meaningful structure in the tracking data but also produces probability estimates that correspond well to real on-field outcomes. Nevertheless, several important limitations remain, highlighting opportunities for future improvement.\
+
+## **Limitation and Future Work**
+
+Despite the model’s strong performance on the available dataset, several limitations should be acknowledged. First, the model uses mainly geometric and movement-based features (such as distances, speeds, and timing). These capture on-field motion but ignore many important contextual factors—like receiver skill differences, defensive strategy, play design, game situation, or coverage rules. Without these elements, the model cannot fully represent the strategic depth of an NFL passing play. 
+
+Second,while the DB-identification method works well in most plays, it can still fail when the defense switches assignments, or brackets the receiver. In those cases, the “nearest defender” might not be the defender actually responsible for coverage, introducing noise into key features.
+
+Furthermore, the dataset is limited to plays where tracking information is complete and clean. This filtering may bias the sample toward well-structured routes and exclude atypical or chaotic plays. And the relatively small dataset for certain route types or rare catch outcomes may limit the model’s ability to generalize across all passing situations in the NFL.
+
+Future extensions of this project could address these limitations in several ways. A natural next step is to incorporate richer contextual and tactical features—including route combinations, defensive shell structures, and pre-snap alignments—to better capture scheme-driven dynamics. Improving the DB-assignment process using tracking-based clustering or neural sequence-matching methods could further enhance the accuracy of defender-receiver pairing. On the modeling side, expanding the dataset across multiple seasons would enable more robust estimation, particularly for less common routes and rare catch outcomes. These extensions offer promising directions for building a more holistic and predictive framework for pass-play evaluation.
