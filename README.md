@@ -32,8 +32,10 @@ This project develops:
 ### 2. Catch Probability Model (`XGBoost`)
 
 - **Model Choice**: Gradient Boosted Decision Tree classifier (`binary:logistic`, evaluated via `logloss`) with 5-Fold Group Cross-Validation partitioned by `game_id` and early stopping (`early_stopping_rounds = 20`).
-- **Feature Vector**: $$\text{Features } X = (\text{distance\_to\_ball}, \text{min\_def\_separation}, \text{speed\_at\_release}, \text{flight\_time}, \text{receiver\_alignment}, \text{route})$$
-- **Predicted Catch Probability**: $$\widehat{P}(\text{Catch}_i) = P(\text{Caught}_i = 1 \mid X_i)$$
+- **Feature Vector**: 
+$$\text{Features } X = (\text{distance\_to\_ball}, \text{min\_def\_separation}, \text{speed\_at\_release}, \text{flight\_time}, \text{receiver\_alignment}, \text{route})$$
+- **Predicted Catch Probability**: 
+$$\widehat{P}(\text{Catch}_i) = P(\text{Caught}_i = 1 \mid X_i)$$
 
 ### 3. Catch Probability Added (CPA / Receptions Over Expected)
 
