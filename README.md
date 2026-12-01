@@ -62,5 +62,3 @@ To clone this repository and reproduce the statistical summaries locally:
    ```bash 
    git clone [https://github.com/emmilymandell/nfl-catch-probability.git](https://github.com/emmilymandell/nfl-catch-probability.git)
    
-   
-   
